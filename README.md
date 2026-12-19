@@ -79,6 +79,7 @@ reference are in [docs/getting_started.md](docs/getting_started.md).
 | [Verification methodology & test-suite status](docs/verification.md) | formal equivalence, the SAT-from-reset miter, Verilator co-sim; the regression numbers |
 | [Supported core IP](docs/supported_ip.md) | every swept core and IP family with its measured result |
 | [Benchmarking](docs/benchmarking.md) | per-core co-simulation vs `read_slang`, the reference frontend's own record, the 4-frontend matrix |
+| [Verilator equivalence](docs/verilator_equiv.md) | formal proof of `read_uhdm` against Verilator's synthesis netlist |
 | [Architecture & supported language features](docs/architecture.md) | the importer's components and the SystemVerilog / VHDL features it handles |
 | [Testing](docs/testing.md) | test structure, running the suites and sweeps, known-failure lists, CI, project layout |
 | [Development](docs/development.md) | adding a construct, debugging, the AI-assisted workflow, contributing |

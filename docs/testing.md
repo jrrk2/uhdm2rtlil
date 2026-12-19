@@ -39,6 +39,10 @@ make test-yosys
 # internal suite + slang miters + Verilator sim-equiv, CVA6 excluded
 cd test && ./run_parallel.sh 6 --no-cva6
 
+# Prove read_uhdm's netlist against Verilator's synthesis backend
+# (docs/verilator_equiv.md; run `make verilator-synth` once first)
+make test-verilator
+
 # Per-IP nightly sweeps (formal vs read_slang + opt-check + Verilator co-sim):
 cd test && python3 core_sweep.py ibex        # ibex | rp32 | cva6 | pavona | tlul | aes | ... | egret | dragonfly | caliptra
 

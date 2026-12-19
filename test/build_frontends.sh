@@ -10,17 +10,29 @@
 # YOSYS_ENABLE_SLANG=ON in the top-level CMake build.  `slang`/`all` are accepted
 # for backward compatibility but only build sv2v.
 #
-# sv2v is cloned and built under build/frontends/.  The script is idempotent:
+# and the formal target of verilator_equiv.py (make test-verilator):
+#
+#   * verilator (https://github.com/openXC7/verilator, branch `synthesis`) --
+#     Verilator with a synthesis backend (--struct-only-output).  NOT the
+#     Verilator the co-simulations run: it is installed under build/frontends/
+#     and never put on PATH.  Built only when asked for by name; `all` leaves
+#     it out (it compiles ABC too, several minutes).
+#
+# Each is cloned and built under build/frontends/.  The script is idempotent:
 # an already-built tool is skipped unless --force is given.
 #
 # Outputs:
 #   build/frontends/sv2v/bin/sv2v    — sv2v binary
+#   build/frontends/verilator/install/bin/verilator
 #   build/frontends/versions.txt     — cloned commit of each tool
 #
 # Host prerequisites:
 #   sv2v : Haskell Stack   (https://get.haskellstack.org/)
+#   verilator : autoconf, flex (+ libfl-dev), bison, help2man
 #
-# Usage: test/build_frontends.sh [--force] [sv2v|slang|all]
+# Usage: test/build_frontends.sh [--force] [sv2v|slang|verilator|all]
+#        VERILATOR_SYNTH_REF=<branch|commit> builds another revision than the
+#        pinned one, e.g. VERILATOR_SYNTH_REF=synthesis for the branch's tip.
 
 set -u
 
@@ -34,12 +46,31 @@ SV2V_REPO="https://github.com/zachjs/sv2v"
 SV2V_DIR="$FRONTENDS_DIR/sv2v"
 SV2V_BIN="$SV2V_DIR/bin/sv2v"
 
+# Pinned: verilator_equiv_expected_fail.txt and verilator_cells.v describe what
+# THIS revision writes.  Bump it together with them.
+VERILATOR_REPO="https://github.com/openXC7/verilator.git"
+VERILATOR_REF="${VERILATOR_SYNTH_REF:-54517bb0033076705fdda31abac3e26c39e0658d}"
+VERILATOR_DIR="$FRONTENDS_DIR/verilator"
+# Fixes to the synthesis backend that are not on the branch yet.  They are made
+# against the pinned revision, so another VERILATOR_SYNTH_REF is built as it is.
+VERILATOR_PATCHES=()
+if [ -z "${VERILATOR_SYNTH_REF:-}" ]; then
+    for p in "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"/patches/verilator/*.patch; do
+        [ -f "$p" ] && VERILATOR_PATCHES+=("$p")
+    done
+fi
+# What an installed build was made from: the revision and the patches
+VERILATOR_STAMP="$VERILATOR_REF"
+[ "${#VERILATOR_PATCHES[@]}" -eq 0 ] \
+    || VERILATOR_STAMP="$VERILATOR_REF+$(cat "${VERILATOR_PATCHES[@]}" | sha256sum | cut -c1-12)"
+VERILATOR_BIN="$VERILATOR_DIR/install/bin/verilator"
+
 FORCE=0
 WHAT="all"
 for arg in "$@"; do
     case "$arg" in
         --force) FORCE=1 ;;
-        sv2v|slang|all) WHAT="$arg" ;;
+        sv2v|slang|verilator|all) WHAT="$arg" ;;
         -h|--help)
             grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown argument: $arg" >&2; exit 1 ;;
@@ -132,8 +163,41 @@ build_slang() {
     return 0
 }
 
+build_verilator() {
+    if [ "$FORCE" -eq 0 ] && [ -x "$VERILATOR_BIN" ] && \
+       [ "$(cat "$VERILATOR_DIR/install/.ref" 2>/dev/null)" = "$VERILATOR_STAMP" ]; then
+        echo "✓ verilator (synthesis) already built: $VERILATOR_BIN (use --force to rebuild)"
+        return 0
+    fi
+    echo "▶ Fetching $VERILATOR_REPO $VERILATOR_REF"
+    [ -d "$VERILATOR_DIR/.git" ] || git init -q "$VERILATOR_DIR" || return 1
+    # abc, sdcparse and tatum are submodules the synthesis backend links
+    ( cd "$VERILATOR_DIR" \
+        && git fetch --depth 1 "$VERILATOR_REPO" "$VERILATOR_REF" \
+        && git checkout -q --force --detach FETCH_HEAD \
+        && git clean -fdq src test_regress/t \
+        && git submodule update --init --recursive --depth 1 ) || return 1
+    local p
+    for p in "${VERILATOR_PATCHES[@]}"; do
+        echo "▶ Applying $(basename "$p")"
+        ( cd "$VERILATOR_DIR" && git apply "$p" ) \
+            || { echo "❌ $p does not apply to $VERILATOR_REF" >&2; return 1; }
+    done
+    echo "▶ Building verilator (synthesis)…"
+    # VERILATOR_ROOT in the environment would redirect the installed script
+    ( cd "$VERILATOR_DIR" && unset VERILATOR_ROOT \
+        && autoconf && ./configure --prefix="$VERILATOR_DIR/install" \
+        && make -j"$NPROC" && make install ) || return 1
+    "$VERILATOR_BIN" --help | grep -q -- --struct-only-output \
+        || { echo "❌ built verilator has no --struct-only-output" >&2; return 1; }
+    echo "$VERILATOR_STAMP" > "$VERILATOR_DIR/install/.ref"
+    record_version verilator "$VERILATOR_DIR"
+    echo "✓ verilator (synthesis) built: $VERILATOR_BIN"
+}
+
 RC=0
 case "$WHAT" in
+    verilator) build_verilator || RC=1 ;;
     sv2v)  build_sv2v  || RC=1 ;;
     slang) build_slang || RC=1 ;;
     all)

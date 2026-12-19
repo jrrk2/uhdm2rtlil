@@ -1,0 +1,287 @@
+From 56615ebc1db9944bfcfa580d437dcce56c80ab19 Mon Sep 17 00:00:00 2001
+From: Dr Jonathan Richard Robert Kimmitt <jonathan@kimmitt.uk>
+Date: Sat, 19 Dec 2026 14:37:54 +0000
+Subject: [PATCH 2/2] lvs_equiv: a port tied to a constant is not an
+ unconnected port
+
+A net nothing drives is a free variable, and a port has one name on both
+sides, so an output whose driver the reader dropped was proved equal to
+anything else dropped.  Constants on JSON ports were one such case (previous
+commit).  The others, found by testing the Verilog side:
+
+- `assign` was read only between single bits: with a bus, part select or
+  concatenation on either side the port stayed free, and 2'b01 proved equal
+  to 2'b11.  Every assign is now split into its bits.
+- a port's bits were looked up from 0 whatever its range, so `output [5:4] o`
+  was compared as o[0] and o[1], which nothing drives.
+- constants wider than 64 bits were cut off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/lvs/cone.cpp              | 95 ++++++++++++++++++++++++++---------
+ src/lvs/json_netlist.cpp      |  2 +-
+ tests/CMakeLists.txt          |  9 ++++
+ tests/lvs/test_const_ports.py | 93 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 175 insertions(+), 24 deletions(-)
+ create mode 100644 tests/lvs/test_const_ports.py
+
+diff --git a/src/lvs/cone.cpp b/src/lvs/cone.cpp
+index 603be70..9dc2f34 100644
+--- a/src/lvs/cone.cpp
++++ b/src/lvs/cone.cpp
+@@ -214,6 +214,61 @@ int expr_width(const Expr &e)
+     }
+ }
+ 
++// Bit `bit` of a constant as written, of any width: parse_init stops at 64.
++// A digit that is x or z reads 0, as it does there.
++bool const_text_bit(const std::string &text, int bit)
++{
++    const auto tick = text.find('\'');
++    if (tick == std::string::npos) return bit < 64 && ((std::strtoull(text.c_str(), nullptr, 10) >> bit) & 1);   // a plain decimal
++    size_t at = tick + 1;
++    if (at < text.size() && (text[at] == 's' || text[at] == 'S')) at++;
++    const char base = at < text.size() ? char(::tolower(text[at])) : 'b';
++    std::string digits;
++    for (size_t i = at + 1; i < text.size(); i++)
++        if (text[i] != '_') digits.push_back(text[i]);
++    if (base == 'd') return bit < 64 && ((std::strtoull(digits.c_str(), nullptr, 10) >> bit) & 1);
++    const int per = base == 'h' ? 4 : base == 'o' ? 3 : 1;
++    if (size_t(bit / per) >= digits.size()) return false;
++    const char c = digits[digits.size() - 1 - size_t(bit / per)];
++    const int v = isdigit((unsigned char)c) ? c - '0' : base == 'h' && isxdigit((unsigned char)c) ? ::tolower(c) - 'a' + 10 : 0;
++    return (v >> (bit % per)) & 1;
++}
++
++// One bit of either side of an assign: a net, or (no name) a constant
++struct AssignBit
++{
++    std::string net;
++    bool value = false;
++};
++
++// The bits of an assign's side, least significant first.  A bus named whole
++// has the bits it is declared with.
++void assign_bits(const Expr &e, const std::map<std::string, Range> &ranges, std::vector<AssignBit> &out)
++{
++    auto span = [&](const Range &r) {
++        for (int i = 0; i < r.width(); i++) out.push_back({bit_name(e.name, r.lsb <= r.msb ? r.lsb + i : r.lsb - i), false});
++    };
++    switch (e.kind) {
++    case Expr::Kind::Id: {
++        auto r = ranges.find(e.name);
++        if (r == ranges.end() || r->second.scalar) out.push_back({e.name, false});
++        else span(r->second);
++        break;
++    }
++    case Expr::Kind::BitSel: out.push_back({bit_name(e.name, e.index), false}); break;
++    case Expr::Kind::PartSel: span(e.range); break;
++    case Expr::Kind::Const: {
++        const int w = e.const_text.find('\'') == std::string::npos ? 32 : expr_width(e);
++        for (int i = 0; i < w; i++) out.push_back({"", const_text_bit(e.const_text, i)});
++        break;
++    }
++    case Expr::Kind::Concat:
++        for (auto it = e.parts.rbegin(); it != e.parts.rend(); ++it) assign_bits(*it, ranges, out);
++        break;
++    case Expr::Kind::Unconnected: break;
++    }
++}
++
+ // The net carrying bit `bit` of a connection, or "" if that bit is not a
+ // plain net (a constant, say).  Used to record what an instance drives.
+ std::string net_of_bit(const Expr &e, int bit)
+@@ -331,33 +386,27 @@ Cones::Cones(const Module &m, BoolNet &net, const std::map<std::string, std::str
+                 inputs_.insert(p.name);
+             else
+                 for (int i = 0; i < p.range.width(); i++)
+-                    inputs_.insert(bit_name(p.name, i));
++                    inputs_.insert(bit_name(p.name, std::min(p.range.msb, p.range.lsb) + i));
+         }
+ 
+-    // `assign n = 1'b0;` is a tie-off, not a free net.  The extraction uses
+-    // these for genuinely-unrouted inputs, and missing them turns each one
+-    // into a free variable -- which makes any miter trivially satisfiable.
++    // `assign n = 1'b0;` is a tie-off and `assign a = b;` an alias, not logic, and neither leaves a free net.  Missing one turns a net
++    // into a free variable -- of one name on both sides, when it is a port, and then whatever drives it is proved equal.  So an assign
++    // is taken bit by bit, whatever the two sides are: buses, part selects, concatenations, constants of any width.
++    std::map<std::string, Range> ranges;
++    for (const auto &d : m.nets) ranges[d.name] = d.range;
++    for (const auto &d : m.ports)
++        if (!d.range.scalar || !ranges.count(d.name)) ranges[d.name] = d.range;
+     for (const auto &a : m.assigns) {
+-        if (a.rhs.kind != Expr::Kind::Const)
+-            continue;
+-        bool v = parse_init(a.rhs.const_text) & 1;
+-        if (a.lhs.kind == Expr::Kind::Id)
+-            const_net_[a.lhs.name] = v;
+-        else if (a.lhs.kind == Expr::Kind::BitSel)
+-            const_net_[bit_name(a.lhs.name, a.lhs.index)] = v;
++        std::vector<AssignBit> lhs, rhs;
++        assign_bits(a.lhs, ranges, lhs);
++        assign_bits(a.rhs, ranges, rhs);
++        for (size_t i = 0; i < lhs.size(); i++) {
++            if (i >= rhs.size()) const_net_[lhs[i].net] = false;   // a shorter value is extended with zeros
++            else if (rhs[i].net.empty()) const_net_[lhs[i].net] = rhs[i].value;
++            else alias_[lhs[i].net] = rhs[i].net;
++        }
+     }
+ 
+-    // `assign a = b;` is an alias, not logic
+-    for (const auto &a : m.assigns)
+-        if (a.lhs.kind == Expr::Kind::Id && a.rhs.kind == Expr::Kind::Id)
+-            alias_[a.lhs.name] = a.rhs.name;
+-        else if (a.lhs.kind == Expr::Kind::BitSel && a.rhs.kind == Expr::Kind::Id)
+-            alias_[bit_name(a.lhs.name, a.lhs.index)] = a.rhs.name;
+-        else if (a.lhs.kind == Expr::Kind::Id && a.rhs.kind == Expr::Kind::BitSel)
+-            alias_[a.lhs.name] = bit_name(a.rhs.name, a.rhs.index);
+-        else if (a.lhs.kind == Expr::Kind::BitSel && a.rhs.kind == Expr::Kind::BitSel)
+-            alias_[bit_name(a.lhs.name, a.lhs.index)] = bit_name(a.rhs.name, a.rhs.index);
+-
+     for (const auto &inst : m.instances) {
+         // A column of a deeper distributed RAM (xcol's DEPTH > 64): the
+         // group reads out on the mux named by GOUT, and that net is the cut.
+@@ -1685,7 +1734,7 @@ std::vector<std::pair<std::string, int>> Cones::output_bits() const
+                 r.emplace_back(p.name, -1);
+             else
+                 for (int i = 0; i < p.range.width(); i++)
+-                    r.emplace_back(p.name, i);
++                    r.emplace_back(p.name, std::min(p.range.msb, p.range.lsb) + i);   // its own numbering: [5:4] has no bit 0
+         }
+     return r;
+ }
+diff --git a/src/lvs/json_netlist.cpp b/src/lvs/json_netlist.cpp
+index eed0d37..d16c2d4 100644
+--- a/src/lvs/json_netlist.cpp
++++ b/src/lvs/json_netlist.cpp
+@@ -114,7 +114,7 @@ Module build_module(const std::string &mname, const json::Value &mod)
+             if (!nn.get("offset").isNull()) offset = nn.get("offset").asInt();
+             upto = !nn.get("upto").isNull() && nn.get("upto").asInt() != 0;
+         }
+-        if (bits.size() > 1) pd.range = Range{int(offset + int64_t(bits.size()) - 1), int(offset), false};
++        if (bits.size() > 1 || offset != 0) pd.range = Range{int(offset + int64_t(bits.size()) - 1), int(offset), false};
+         m.ports.push_back(pd);
+         for (size_t i = 0; i < bits.size(); i++) {
+             const int64_t idx = offset + (upto ? int64_t(bits.size()) - 1 - int64_t(i) : int64_t(i));
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index a5d69b6..f13a47f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -107,6 +107,15 @@ if(LVS_VERILOG_AVAILABLE AND Python3_Interpreter_FOUND)
+   )
+   set_tests_properties(lvs_ff_pins_test PROPERTIES SKIP_RETURN_CODE 77)
+ 
++  # A port tied to a constant is that constant, not an unconnected port (see
++  # tests/lvs/test_const_ports.py).
++  add_test(
++    NAME lvs_const_ports_test
++    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lvs/test_const_ports.py
++            --lvs-equiv $<TARGET_FILE:lvs_equiv>
++  )
++  set_tests_properties(lvs_const_ports_test PROPERTIES SKIP_RETURN_CODE 77)
++
+   # IOB-site seeding vs XDC labelling: an input pad with no routing still
+   # enters the graph, and an output-only pad keeps the name on the side the
+   # design drives (see tests/lvs/test_iob_pad_direction.py).
+diff --git a/tests/lvs/test_const_ports.py b/tests/lvs/test_const_ports.py
+new file mode 100644
+index 0000000..f39cf0d
+--- /dev/null
++++ b/tests/lvs/test_const_ports.py
+@@ -0,0 +1,93 @@
++#!/usr/bin/env python3
++"""A port tied to a constant is that constant, not an unconnected port.
++
++A net nothing drives is a free variable, named alike on both sides when it is
++a port, so a driver the reader drops makes any two drivers prove equal.  Each
++case drives the output `o` some way on each side -- constants, buses, part
++selects, concatenations, buses that do not start at bit 0, from Verilog and
++from JSON -- and says whether the two are equal.
++
++Usage: test_const_ports.py --lvs-equiv <exe>
++"""
++import argparse
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++
++def netlist_json(bits,**kw):
++    n = {'c':[2],'d':[3],'q':[4]}
++    if bits is not None:
++        n['o'] = bits
++    return json.dumps({'modules':{'top':{'attributes':{'top':'1'},'ports':{'c':{'direction':'input','bits':[2]},'d':{'direction':'input','bits':[3]},'q':{'direction':'output','bits':[4]},'o':dict({'direction':'output','bits':bits},**kw)},
++     'cells':{'x':{'type':'FDRE','parameters':{'INIT':'0'},'attributes':{},'connections':{'C':[2],'D':[3],'CE':['1'],'R':['0'],'Q':[4]}}},
++     'netnames':{k:dict({'bits':b,'attributes':{}},**(kw if k=='o' else {})) for k,b in n.items()}}}})
++def verilog(decl,body): return f"module top(input c,input d,output q,output {decl} o);\n FDRE #(.INIT(1'b0)) x(.Q(q),.C(c),.D(d),.CE(1'b1),.R(1'b0));\n {body}\nendmodule\n"
++
++
++# name, gold, gate, equal
++CASES = [
++    ('json bus 01/01',netlist_json(['1','0']),netlist_json(['1','0']),1),
++    ('json bus 01/11',netlist_json(['1','0']),netlist_json(['1','1']),0),
++    ('json mix d,0/d,1',netlist_json([3,'0']),netlist_json([3,'1']),0),
++    ('json offset',netlist_json(['1','0'],offset=4),netlist_json(['0','0'],offset=4),0),
++    ('json offset eq',netlist_json(['1','0'],offset=4),netlist_json(['1','0'],offset=4),1),
++    ('json 1bit offset',netlist_json(['1'],offset=4),netlist_json(['0'],offset=4),0),
++    ('json upto',netlist_json(['1','0'],upto=1),netlist_json(['0','1'],upto=1),0),
++    ('v [5:4]',verilog('[5:4]',"assign o=2'b01;"),verilog('[5:4]',"assign o=2'b00;"),0),
++    ('v [5:4] logic',verilog('[5:4]',"assign o={d,d};"),verilog('[5:4]',"assign o={d,c};"),0),
++    ('v [5:4]=json',verilog('[5:4]',"assign o=2'b01;"),netlist_json(['1','0'],offset=4),1),
++    ('v [4:4]=json',verilog('[4:4]',"assign o=1'b1;"),netlist_json(['1'],offset=4),1),
++    ('v [0:1]',verilog('[0:1]',"assign o=2'b01;"),verilog('[0:1]',"assign o[0]=1'b0; assign o[1]=1'b1;"),1),
++    ('v 80 bits',verilog('[79:0]',"assign o=80'h8000_0000_0000_0000_0000;"),verilog('[79:0]',"assign o=80'h0;"),0),
++    ('v zero-extend',verilog('[3:0]',"assign o=2'b11;"),verilog('[3:0]',"assign o=4'b0011;"),1),
++    ('v bus alias',verilog('[1:0]',"wire [1:0] w; assign w={c,d}; assign o=w;"),verilog('[1:0]',"assign o={d,c};"),0),
++    ('v bus alias eq',verilog('[1:0]',"wire [1:0] w; assign w={c,d}; assign o=w;"),verilog('[1:0]',"assign o={c,d};"),1),
++    ('json 0/undriven',netlist_json(['0']),netlist_json([9]),0),
++    ('json 1/undriven',netlist_json(['1']),netlist_json([9]),0),
++    ('json 0/x',netlist_json(['0']),netlist_json(['x']),0),
++    ('json 0/z',netlist_json(['0']),netlist_json(['z']),0),
++    ('json 0/logic d',netlist_json(['0']),netlist_json([3]),0),
++    ('v bit 0/0',verilog('',"assign o=1'b0;"),verilog('',"assign o=1'b0;"),1),
++    ('v bit 0/1',verilog('',"assign o=1'b0;"),verilog('',"assign o=1'b1;"),0),
++    ('v bit 0/undriven',verilog('',"assign o=1'b0;"),verilog('',""),0),
++    ('v bus 01/01',verilog('[1:0]',"assign o=2'b01;"),verilog('[1:0]',"assign o=2'b01;"),1),
++    ('v bus 01/11',verilog('[1:0]',"assign o=2'b01;"),verilog('[1:0]',"assign o=2'b11;"),0),
++    ('v bus 01/00',verilog('[1:0]',"assign o=2'b01;"),verilog('[1:0]',"assign o=2'b00;"),0),
++    ('v bus hex',verilog('[3:0]',"assign o=4'h8;"),verilog('[3:0]',"assign o=4'h0;"),0),
++    ('v range/range',verilog('[3:0]',"assign o[3:2]=2'b10; assign o[1:0]=2'b00;"),verilog('[3:0]',"assign o[3:2]=2'b00; assign o[1:0]=2'b00;"),0),
++    ('v concat',verilog('[1:0]',"assign o={d,1'b0};"),verilog('[1:0]',"assign o={d,1'b1};"),0),
++    ('v bits=bus',verilog('[1:0]',"assign o[1]=1'b1; assign o[0]=1'b0;"),verilog('[1:0]',"assign o=2'b10;"),1),
++    ('v/json bus',verilog('[1:0]',"assign o=2'b10;"),netlist_json(['0','1']),1),
++    ('v/json bus ne',verilog('[1:0]',"assign o=2'b10;"),netlist_json(['0','0']),0)]
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument('--lvs-equiv', required=True)
++    exe = os.path.abspath(ap.parse_args().lvs_equiv)
++    bad = 0
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, gold, gate, equal in CASES:
++            paths = []
++            for side, text in (('gold', gold), ('gate', gate)):
++                paths.append(os.path.join(tmp, side + ('.json' if text[0] == '{' else '.v')))
++                with open(paths[-1], 'w') as fh:
++                    fh.write(text)
++            p = subprocess.run([exe, '--gold', paths[0], '--gate', paths[1], '--top', 'top'],
++                               capture_output=True, text=True)
++            if 'solver not found' in p.stderr:
++                print('SKIP: no solver')
++                return 77
++            ok = p.returncode == 0 if equal else p.returncode == 1 and '  DIFFER  o' in p.stdout
++            print(f"{'ok  ' if ok else 'FAIL'} {name}: {'equal' if equal else 'different'}")
++            if not ok:
++                bad += 1
++                print(p.stdout + p.stderr)
++    return 1 if bad else 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+-- 
+2.53.0
+

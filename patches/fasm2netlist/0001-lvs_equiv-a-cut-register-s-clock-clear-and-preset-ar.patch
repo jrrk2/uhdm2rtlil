@@ -1,0 +1,304 @@
+From 44d8c514183bf0c65c3a298d2a34270c8653723c Mon Sep 17 00:00:00 2001
+From: Dr Jonathan Richard Robert Kimmitt <jonathan@kimmitt.uk>
+Date: Sat, 19 Dec 2026 14:26:30 +0000
+Subject: [PATCH 1/2] lvs_equiv: a cut register's clock, clear and preset are
+ compared as its data is
+
+Every flip-flop is reduced to a plain D register: its enable, synchronous
+set/reset and IS_<pin>_INVERTED inversions are logic in front of it.  The pins
+left over are outputs of the miter, labelled reg/D, reg/C, reg/CLR and
+reg/PRE.  Until now only the next-state value was compared, so a register on
+another clock, or reset with a clock on one side and without on the other, was
+proved equal, and the clock edge was read from the cell and not from any
+inverter in front of it.
+
+Registers extracted from a bitstream have their clock as configuration and not
+as a net, and are compared as before.
+
+Also: an output tied to a constant was skipped by the JSON reader and so read
+as a free net, the same one on both sides: 0 was proved equal to 1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/lvs/cone.cpp          |  31 +++++++++++-
+ src/lvs/cone.hpp          |   9 ++++
+ src/lvs/json_netlist.cpp  |   9 +++-
+ src/lvs/lvs_equiv.cpp     |  14 ++++-
+ tests/CMakeLists.txt      |  10 ++++
+ tests/lvs/test_ff_pins.py | 104 ++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 174 insertions(+), 3 deletions(-)
+ create mode 100644 tests/lvs/test_ff_pins.py
+
+diff --git a/src/lvs/cone.cpp b/src/lvs/cone.cpp
+index 90fe5f0..603be70 100644
+--- a/src/lvs/cone.cpp
++++ b/src/lvs/cone.cpp
+@@ -1568,9 +1568,12 @@ Lit Cones::next_state(const std::string &state_name)
+         return inverted_.count(shared_symbol(state_name)) ? negate(next) : next;
+     }
+ 
++    // A pin as the register sees it: an inversion the cell has built in is logic in front of a plain one
+     auto pin_lit = [&](const char *p, Lit dflt) {
+         const Pin *q = ff.find_pin(p);
+-        return q ? eval_expr(q->conn, 0) : dflt;
++        if (!q) return dflt;
++        const Lit l = eval_expr(q->conn, 0);
++        return param_str(ff, std::string("IS_") + p + "_INVERTED", "0").back() == '1' ? negate(l) : l;
+     };
+ 
+     Lit d = pin_lit("D", LIT_FALSE);
+@@ -1599,6 +1602,32 @@ Lit Cones::next_state(const std::string &state_name)
+     return inverted_.count(shared_symbol(state_name)) ? negate(next) : next;
+ }
+ 
++bool Cones::has_ctl_pins(const std::string &state) const
++{
++    auto it = ff_by_state_.find(state);
++    return it != ff_by_state_.end() && !is_xcol(it->second->type) && it->second->find_pin("C");
++}
++
++Cones::CtlPins Cones::ctl_pins(const std::string &state)
++{
++    const Instance &ff = *ff_by_state_.at(state);
++    auto active = [&](const char *p) {
++        const Pin *q = ff.find_pin(p);
++        if (!q) return LIT_FALSE;
++        const Lit l = eval_expr(q->conn, 0);
++        const bool inv = param_str(ff, std::string("IS_") + p + "_INVERTED", "0").back() == '1';
++        return inv ? negate(l) : l;
++    };
++    CtlPins pins;
++    pins.clock = eval_expr(ff.find_pin("C")->conn, 0);
++    if (clock_inverted(state) == 1) pins.clock = negate(pins.clock);
++    pins.clear = active("CLR");
++    pins.preset = active("PRE");
++    // a register stored inverted is cleared where its counterpart is preset
++    if (inverted_.count(shared_symbol(state))) std::swap(pins.clear, pins.preset);
++    return pins;
++}
++
+ int Cones::clock_inverted(const std::string &state) const
+ {
+     auto it = ff_by_state_.find(state);
+diff --git a/src/lvs/cone.hpp b/src/lvs/cone.hpp
+index b2d6fcf..99a4cea 100644
+--- a/src/lvs/cone.hpp
++++ b/src/lvs/cone.hpp
+@@ -103,6 +103,15 @@ class Cones
+ 
+     // Next-state of the register driving `state_name`, as a literal.
+     Lit next_state(const std::string &state_name);
++    // The pins a cut register has besides its data: its clock, as the function whose RISING edge captures (a falling-edge register's is
++    // the complement), and its asynchronous clear and preset, active high (constant 0 when it has none).  A register extracted from a
++    // bitstream has its clock as configuration and not as a net, so it has none of these: has_ctl_pins is false.
++    struct CtlPins
++    {
++        Lit clock, clear, preset;
++    };
++    bool has_ctl_pins(const std::string &state) const;
++    CtlPins ctl_pins(const std::string &state);
+     // Value of an output port bit, e.g. ("led", 3).
+     Lit output_bit(const std::string &port, int bit);
+     // Any net, by name -- for comparing an internal node rather than a
+diff --git a/src/lvs/json_netlist.cpp b/src/lvs/json_netlist.cpp
+index 014065f..eed0d37 100644
+--- a/src/lvs/json_netlist.cpp
++++ b/src/lvs/json_netlist.cpp
+@@ -92,6 +92,7 @@ Module build_module(const std::string &mname, const json::Value &mod)
+     m.name = mname;
+     std::map<int64_t, std::string> canon;       // bit -> its one name
+     std::vector<std::pair<std::string, int64_t>> aliases;
++    std::vector<Assign> ties;                   // port bits that are constants
+ 
+     // Ports first: a port's name is the bit's name, as in the Verilog, where
+     // the port wire is the one the instances connect to.  A port's index
+@@ -116,9 +117,14 @@ Module build_module(const std::string &mname, const json::Value &mod)
+         if (bits.size() > 1) pd.range = Range{int(offset + int64_t(bits.size()) - 1), int(offset), false};
+         m.ports.push_back(pd);
+         for (size_t i = 0; i < bits.size(); i++) {
+-            if (bits[i].type != json::Type::Int) continue;
+             const int64_t idx = offset + (upto ? int64_t(bits.size()) - 1 - int64_t(i) : int64_t(i));
+             const std::string nm = bits.size() == 1 && offset == 0 ? pv.first : pv.first + "[" + std::to_string(idx) + "]";
++            if (bits[i].type != json::Type::Int) {
++                // An output tied off.  Left out, it reads as an undriven net, free and of one name on both sides: 0 proves equal to 1
++                const std::string v = bits[i].asString();
++                if (v == "0" || v == "1") ties.push_back(Assign{id(nm), const_bit(v)});
++                continue;
++            }
+             canon.emplace(bits[i].asInt(), nm);
+         }
+     }
+@@ -161,6 +167,7 @@ Module build_module(const std::string &mname, const json::Value &mod)
+         }
+         m.instances.push_back(std::move(inst));
+     }
++    m.assigns = std::move(ties);
+     // Every bit a wire of its own, as splitnets leaves it
+     for (const auto &kv : canon) {
+         PortDecl w;
+diff --git a/src/lvs/lvs_equiv.cpp b/src/lvs/lvs_equiv.cpp
+index e19022c..2b70926 100644
+--- a/src/lvs/lvs_equiv.cpp
++++ b/src/lvs/lvs_equiv.cpp
+@@ -1128,7 +1128,18 @@ static int run(int argc, char **argv)
+ 
+     for (const auto &[g, t] : common) {
+         if (!only.empty() && g.find(only) == std::string::npos) continue;
+-        check(g == t ? g : (g + " = " + t), gold.next_state(g), gate.next_state(t));
++        auto pin = [&](const char *p) { return g == t ? g + "/" + p : g + "/" + p + " = " + t + "/" + p; };
++        check(pin("D"), gold.next_state(g), gate.next_state(t));
++        // A cut register's other pins are outputs of the logic as its data is.  Its D above is the value the next edge leaves in it,
++        // enable and synchronous reset included, since a synthesis may put those in either place; what clocks it and what resets it
++        // without a clock are not in that value.
++        if (gold.has_ctl_pins(g) && gate.has_ctl_pins(t)) {
++            const Cones::CtlPins gp = gold.ctl_pins(g), tp = gate.ctl_pins(t);
++            // tied to a constant it never ticks, whichever constant that is
++            if (!gold.clock_is_constant(g) || !gate.clock_is_constant(t)) check(pin("C"), gp.clock, tp.clock);
++            if (gp.clear != LIT_FALSE || tp.clear != LIT_FALSE) check(pin("CLR"), gp.clear, tp.clear);
++            if (gp.preset != LIT_FALSE || tp.preset != LIT_FALSE) check(pin("PRE"), gp.preset, tp.preset);
++        }
+     }
+     // Clock polarity of every matched register: configuration, like a RAM's width.  The proof itself has no edges, so the edge a register
+     // captures on is held against the bitstream here.  (Which clock net drives it is a separate question -- clocks are assumed common.)
+@@ -1137,6 +1148,7 @@ static int run(int argc, char **argv)
+         for (const auto &[g, t] : common) {
+             int gp = gold.clock_inverted(g), tp = gate.clock_inverted(t);
+             if (gp < 0 || tp < 0) continue;
++            if (gold.has_ctl_pins(g) && gate.has_ctl_pins(t)) continue;   // compared as reg/C above
+             // a clock tied to a constant never ticks, so its edge is nobody's
+             // business: the placer may fold any inversion into the slice
+             if (gold.clock_is_constant(g)) { never_clocked++; continue; }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 926f681..a5d69b6 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -97,6 +97,16 @@ if(LVS_VERILOG_AVAILABLE AND Python3_Interpreter_FOUND)
+             --lvs-equiv $<TARGET_FILE:lvs_equiv>
+   )
+ 
++  # A register's enable, synchronous reset and inversions are logic on its
++  # data; its clock, clear and preset are compared as its data is (see
++  # tests/lvs/test_ff_pins.py).
++  add_test(
++    NAME lvs_ff_pins_test
++    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lvs/test_ff_pins.py
++            --lvs-equiv $<TARGET_FILE:lvs_equiv>
++  )
++  set_tests_properties(lvs_ff_pins_test PROPERTIES SKIP_RETURN_CODE 77)
++
+   # IOB-site seeding vs XDC labelling: an input pad with no routing still
+   # enters the graph, and an output-only pad keeps the name on the side the
+   # design drives (see tests/lvs/test_iob_pad_direction.py).
+diff --git a/tests/lvs/test_ff_pins.py b/tests/lvs/test_ff_pins.py
+new file mode 100644
+index 0000000..7325809
+--- /dev/null
++++ b/tests/lvs/test_ff_pins.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""A cut register's pins are compared like any output of the logic.
++
++Every flip-flop is reduced to a plain D register: its enable, synchronous
++set/reset and built-in inversions are logic in front of it.  What is left --
++its data, clock, asynchronous clear and preset -- are outputs of the miter,
++labelled reg/D, reg/C, reg/CLR and reg/PRE.  So two spellings of one register
++(FDRE with an enable, or a mux in front of one without) prove equal, and
++registers on another clock or edge, or reset with a clock instead of without,
++do not.  Also: an output tied off in a JSON netlist is that constant, not a
++free net.
++
++Usage: test_ff_pins.py --lvs-equiv <exe>
++"""
++import argparse
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++HEAD = 'module top(input c, input c2, input d, input e, input r, output q);\n  wire w;\n'
++PLAIN = ".CE(1'b1),.R(1'b0)"
++
++
++def ff(pins, cell='FDRE', par='', pre=''):
++    return f"{HEAD}  {pre}\n  {cell} #(.INIT(1'b0){par}) x (.Q(q),{pins});\nendmodule\n"
++
++
++def lut1_inv(net):
++    return f"LUT1 #(.INIT(2'b01)) m (.I0({net}),.O(w));"
++
++
++MUX = "LUT3 #(.INIT(8'hca)) m (.I0(q),.I1(d),.I2(e),.O(w));"
++MUX_R = "LUT4 #(.INIT(16'h00ca)) m (.I0(q),.I1(d),.I2(e),.I3(r),.O(w));"
++BASE = ff('.C(c),.D(d),' + PLAIN)
++
++# name, gold, gate, the label that must differ (None: they are equal)
++CASES = [
++    ('an enable is a mux on the data', ff(".C(c),.D(d),.CE(e),.R(1'b0)"), ff('.C(c),.D(w),' + PLAIN, pre=MUX), None),
++    ('so is a synchronous reset', ff('.C(c),.D(d),.CE(e),.R(r)'), ff('.C(c),.D(w),' + PLAIN, pre=MUX_R), None),
++    ('an enable left out', ff(".C(c),.D(d),.CE(e),.R(1'b0)"), BASE, 'q/D'),
++    ('a falling edge is an inverted clock', ff('.C(c),.D(d),' + PLAIN, 'FDRE_1'),
++     ff('.C(w),.D(d),' + PLAIN, pre=lut1_inv('c')), None),
++    ('by type or by parameter', ff('.C(c),.D(d),' + PLAIN, 'FDRE_1'),
++     ff('.C(c),.D(d),' + PLAIN, par=",.IS_C_INVERTED(1'b1)"), None),
++    ('the other edge', BASE, ff('.C(c),.D(d),' + PLAIN, 'FDRE_1'), 'q/C'),
++    ('the other edge, inverted in a LUT', BASE, ff('.C(w),.D(d),' + PLAIN, pre=lut1_inv('c')), 'q/C'),
++    ('another clock', BASE, ff('.C(c2),.D(d),' + PLAIN), 'q/C'),
++    ('IS_D_INVERTED is an inverter', ff('.C(c),.D(d),' + PLAIN, par=",.IS_D_INVERTED(1'b1)"),
++     ff('.C(c),.D(w),' + PLAIN, pre=lut1_inv('d')), None),
++    ('... which counts', ff('.C(c),.D(d),' + PLAIN, par=",.IS_D_INVERTED(1'b1)"), BASE, 'q/D'),
++    ('IS_CLR_INVERTED too', ff(".C(c),.D(d),.CE(1'b1),.CLR(r)", 'FDCE', ",.IS_CLR_INVERTED(1'b1)"),
++     ff(".C(c),.D(d),.CE(1'b1),.CLR(w)", 'FDCE', pre=lut1_inv('r')), None),
++    ('reset without a clock, and with', ff(".C(c),.D(d),.CE(1'b1),.CLR(r)", 'FDCE'),
++     ff(".C(c),.D(d),.CE(1'b1),.R(r)"), 'q/CLR'),
++    ('preset for clear', ff(".C(c),.D(d),.CE(1'b1),.CLR(r)", 'FDCE'),
++     ff(".C(c),.D(d),.CE(1'b1),.PRE(r)", 'FDPE'), 'q/PRE'),
++]
++
++
++def tied(value):
++    """A JSON netlist: one register, and an output tied to value."""
++    return json.dumps({'modules': {'top': {
++        'attributes': {'top': '1'},
++        'ports': {'c': {'direction': 'input', 'bits': [2]}, 'd': {'direction': 'input', 'bits': [3]},
++                  'q': {'direction': 'output', 'bits': [4]}, 'o': {'direction': 'output', 'bits': [value]}},
++        'cells': {'x': {'type': 'FDRE', 'parameters': {'INIT': '0'}, 'attributes': {},
++                        'connections': {'C': [2], 'D': [3], 'CE': ['1'], 'R': ['0'], 'Q': [4]}}},
++        'netnames': {n: {'bits': [b], 'attributes': {}} for n, b in (('c', 2), ('d', 3), ('q', 4), ('o', value))}}}})
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument('--lvs-equiv', required=True)
++    exe = os.path.abspath(ap.parse_args().lvs_equiv)
++    cases = [(*c, '.v') for c in CASES]
++    cases += [('outputs tied alike', tied('0'), tied('0'), None, '.json'),
++              ('outputs tied to 0 and 1', tied('0'), tied('1'), 'o', '.json')]
++    bad = 0
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, gold, gate, differs, ext in cases:
++            paths = []
++            for side, text in (('gold', gold), ('gate', gate)):
++                paths.append(os.path.join(tmp, side + ext))
++                with open(paths[-1], 'w') as fh:
++                    fh.write(text)
++            p = subprocess.run([exe, '--gold', paths[0], '--gate', paths[1], '--top', 'top'],
++                               capture_output=True, text=True)
++            if 'solver not found' in p.stderr:
++                print('SKIP: no solver')
++                return 77
++            found = [ln.split()[1] for ln in p.stdout.splitlines() if ln.startswith('  DIFFER')]
++            ok = p.returncode == 0 and ' 0 differ' in p.stdout if differs is None \
++                else p.returncode == 1 and differs in found
++            print(f"{'ok  ' if ok else 'FAIL'} {name}: {'equal' if differs is None else differs + ' differs'}")
++            if not ok:
++                bad += 1
++                print(p.stdout + p.stderr)
++    return 1 if bad else 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+-- 
+2.53.0
+

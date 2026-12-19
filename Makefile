@@ -1,5 +1,5 @@
 # Top-level Makefile for uhdm2rtlil
-.PHONY: all debug test test-read-sv test-mcp test-all test-cores test-cva6 test-yosys frontends test-matrix clean plugin install help checkout checkout-dev require-tests
+.PHONY: all debug test test-read-sv test-mcp test-all test-cores test-cva6 test-yosys frontends test-matrix verilator-synth test-verilator clean plugin install help checkout checkout-dev require-tests
 
 # Use bash as the default shell
 SHELL := /usr/bin/env bash
@@ -142,6 +142,16 @@ test-matrix: require-tests all frontends
 	@echo "Running 4-frontend regression matrix..."
 	@cd test && python3 run_frontend_matrix.py
 
+# Verilator's synthesis branch (openXC7/verilator) as a formal target: every
+# test is read by the plugin (read_uhdm) and by Verilator, and the two netlists
+# are proved equal.  Yosys's Verilog frontend does not read the design.  See
+# docs/verilator_equiv.md; MATCH=<substring> selects tests.
+verilator-synth: require-tests
+	@cd test && ./build_frontends.sh verilator
+
+test-verilator: require-tests all verilator-synth
+	@cd test && ./verilator_equiv.py --all --match "$(MATCH)" --jobs $(CPU_CORES) --out verilator_equiv.csv
+
 # XiangShan (香山) core.  The core is written in Chisel, so the sweep GENERATES
 # its SystemVerilog with mill + firtool before reading it; the generation step
 # lives in the manifest (test/ext_ip/xiangshan-core*.json) and is skipped once
@@ -239,6 +249,8 @@ help:
 	@echo "  test-yosys - Run Yosys tests only"
 	@echo "  frontends  - Build sv2v for the 4-frontend matrix (slang is built into yosys)"
 	@echo "  test-matrix - Run the 4-frontend regression matrix (internal tests)"
+	@echo "  test-verilator - Prove read_uhdm == Verilator's synthesis netlist, per test"
+	@echo "  verilator-synth - Build the Verilator synthesis branch that needs"
 	@echo "  xiangshan-core      - Generate (Chisel) + sweep the XiangShan core, MinimalConfig"
 	@echo "  xiangshan-core-full - the COMPLETE Kunminghu core (DefaultConfig), every module,"
 	@echo "                        from the published generated RTL (the nightly CI family)"

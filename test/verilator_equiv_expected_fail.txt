@@ -1,0 +1,48 @@
+# Tests whose read_uhdm and Verilator netlists are known to differ (verilator_equiv.py).
+# A listed test that becomes equal fails the run: remove it with the fix.
+# Recorded at Verilator 54517bb0 + patches/verilator, 12-cycle bounded proof.
+
+# --- read_uhdm is wrong (checked against the source)
+ClogOfParamOfInstanceInitializedByStructMember  # $clog2 of a struct-member parameter: 0, should be 4
+EnumFirstInInitial
+FunctionCallsFunctionWithIndexedPartSelectAsArgument  # nested function result lost: 0000, should be 00cd
+assignment-pattern  # '{31:1, ...} on a packed vector reads 0
+cmp_width_nested_unsized_literal  # ge_lit is evaluated at 64 bits, not 32, when the difference goes negative
+iface_array_elem_cfg_param  # reads the default CFG.DAT (8), should be 16
+mem2reg_test6  # an input port is driven by an adder
+typedef_packed_enum_array  # a[0] of a packed enum array selects one bit, not 32
+unbased_unsized_param  # o14: #('1)
+yosys_issue_6346_unsized_literal_bit31  # also in slang_miter_expected_fail.txt
+yosys_issue_6401_union_signed_cast  # also in slang_miter_expected_fail.txt
+
+# --- Several drivers on one net in read_uhdm's netlist
+slang_issues/issue_1443_overly_conservative_race_detection_for_separate
+yosys_issues/issue_5212_multiple_drivers_on_a_variable_in_h0
+yosys_issues/issue_5212_multiple_drivers_on_a_variable_in_h1
+
+# --- Verilator is wrong, in its front end rather than the synthesis backend
+sv_elab_issues/issue_158_support_prev_on_enum_values  # .prev of a value that is no member looks at its low bits only
+yosys_issues/issue_6628_read_verilog_sv_evaluates_the_override  # width a parameter override is evaluated at
+
+# --- The source leaves it open (X, a race, an out-of-range read), or an attribute only one side honours
+anyseq_attr
+mem2reg_test1
+packed_inner_index_oor  # only r, a read of a bit that does not exist
+regbank_depth1
+slang_issues/issue_1124_slang_netlist_issue_with_net_declaration
+slang_issues/issue_2189_16_x_size_cast_of_a
+sv_elab_issues/issue_372_unsigned_comparison_treated_as_signed_h1
+sv_elab_issues/issue_405_gclk_not_honoured_always_posedge_gbl  # (* gclk *) clock
+sv_tests/enum_xx
+unsized_literal_wide_xz
+yosys_issues/issue_2596_assertpmux_pass_generates_wrong_assertions_for
+yosys_issues/issue_27_problem_with_hls_generated_code
+yosys_issues/issue_2976_ecp5_can_t_map_true_dual
+yosys_issues/issue_3689_error_for_partly_out_of_bounds
+# "unique case" whose arms overlap: Verilator trusts the keyword
+ibex_cs_registers
+ibex_id_stage
+
+# --- A string output: read_uhdm makes the port 1 bit, Verilator 64
+StringAssignConcatenation
+StringLocalParamInitByConcatenation

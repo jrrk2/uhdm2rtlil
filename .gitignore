@@ -110,3 +110,6 @@ test/parallel_results/
 test/yosys_issues/harvest/
 test/sv_elab_issues/harvest/
 test/slang_issues/harvest/
+# verilator_equiv.py: per-test work directory and the summary
+test/**/verilator_equiv/
+test/verilator_equiv.csv
